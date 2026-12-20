@@ -20,23 +20,26 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
 
+        val crashGuard = ServiceCrashGuard(this)
         OrionRuntime.refreshSession(this)
         val api = GolosApi(OrionRuntime.database(this), OrionRuntime.server(this))
         val store = SessionStore(this)
-        resumeBackgroundListeningIfEnabled()
+        resumeBackgroundListeningIfEnabled(crashGuard)
 
         setContent {
             GolosTheme {
-                GolosApp(api = api, store = store)
+                GolosApp(api = api, store = store, crashGuard = crashGuard)
             }
         }
     }
 
     /**
-     * Background start of a microphone foreground service is blocked on Android 14+,
-     * so listening resumes here, while the app is in the foreground.
+     * Background start of a microphone foreground service is blocked on Android
+     * 12+, and a previously crashing service must not take the app down with it:
+     * the guard suspends the feature so the app always opens.
      */
-    private fun resumeBackgroundListeningIfEnabled() {
+    private fun resumeBackgroundListeningIfEnabled(crashGuard: ServiceCrashGuard) {
+        if (crashGuard.isSuspended()) return
         if (!BackgroundListeningPreferences(this).load()) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         WakeWordService.start(this)

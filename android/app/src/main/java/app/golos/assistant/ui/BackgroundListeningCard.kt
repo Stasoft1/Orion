@@ -16,12 +16,24 @@ import app.golos.assistant.WakeWordService
 fun BackgroundListeningCard(
     enabled: Boolean,
     running: Boolean,
+    backgroundNotice: String?,
     voiceConfirmation: Boolean,
     onVoiceConfirmationChange: (Boolean) -> Unit,
     onToggle: (Boolean) -> Unit,
 ) {
     GlassCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(18.dp)) {
+            if (backgroundNotice != null) {
+                Surface(
+                    color = Color(0xFFFDA4AF).copy(alpha = 0.12f),
+                    contentColor = Color(0xFFFDA4AF),
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(backgroundNotice, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                }
+                Spacer(Modifier.height(10.dp))
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Hearing, null, tint = Violet, modifier = Modifier.size(22.dp))
                 Spacer(Modifier.width(10.dp))

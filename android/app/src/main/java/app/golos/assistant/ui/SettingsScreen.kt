@@ -48,6 +48,7 @@ fun SettingsScreen(
     onVoiceSettingsChange: (VoiceExecutionSettings) -> Unit,
     backgroundEnabled: Boolean,
     backgroundRunning: Boolean,
+    backgroundNotice: String?,
     voiceConfirmation: Boolean,
     onVoiceConfirmationChange: (Boolean) -> Unit,
     onBackgroundListeningChange: (Boolean) -> Unit,
@@ -187,6 +188,7 @@ fun SettingsScreen(
             BackgroundListeningCard(
                 enabled = backgroundEnabled,
                 running = backgroundRunning,
+                backgroundNotice = backgroundNotice,
                 voiceConfirmation = voiceConfirmation,
                 onVoiceConfirmationChange = onVoiceConfirmationChange,
                 onToggle = ::toggleBackgroundListening,

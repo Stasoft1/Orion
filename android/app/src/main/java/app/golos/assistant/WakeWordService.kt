@@ -32,33 +32,28 @@ object OrionBackgroundState {
     var isRunning: Boolean = false
         private set
 
-    /** True while the app's own screen is using the microphone; the service yields. */
+    /** True while the app screen uses the microphone; the service yields. */
     @Volatile
     var foregroundMicActive: Boolean = false
-
-    /** Standby restarts inside the current window, surfaced in the notification. */
-    @Volatile
-    var restartsPerWindow: Int = 0
-        private set
 
     fun mark(running: Boolean) {
         isRunning = running
     }
-
-    fun reportRestarts(count: Int) {
-        restartsPerWindow = count
-    }
 }
 
 /**
- * Foreground microphone service: stands by for «эй, Орион», captures one command
- * utterance afterwards and executes it without any button press.
+ * Foreground microphone service: stands by for «эй, Орион» and executes the
+ * following command without any button press.
  *
- * Ordering rules that prevent the microphone feedback loop:
- *  - the recognizer is destroyed before the assistant starts speaking;
- *  - listening resumes only after TTS finished plus a settle delay;
- *  - recognized text matching the assistant's own speech is discarded;
- *  - restarts are paced, with a circuit breaker on runaway error loops.
+ * Startup order matters. `startForeground()` must run before any heavy work,
+ * otherwise Android kills the process with
+ * `ForegroundServiceDidNotStartInTimeException` — that was the crash on toggle
+ * and on app start. Heavy initialisation (database, HTTP server, TTS) is
+ * deferred until the service is already in the foreground.
+ *
+ * Feedback-loop protections from 3.2.0 are unchanged: paced restarts with a
+ * circuit breaker, echo suppression, microphone released while TTS talks, and
+ * yielding the microphone to the app screen.
  */
 class WakeWordService : Service() {
 
@@ -68,7 +63,8 @@ class WakeWordService : Service() {
     private var recognizer: SpeechRecognizer? = null
     private var speechOutput: SpeechOutput? = null
     private val pacing = WakeWordPacing()
-    private var feedback = FeedbackPreferences(this)
+
+    private var feedback: FeedbackPreferences? = null
 
     @Volatile
     private var shouldListen = false
@@ -76,20 +72,51 @@ class WakeWordService : Service() {
     @Volatile
     private var phase = Phase.IDLE
 
+    @Volatile
+    private var runtimeReady = false
+
     private var resumeTask: Runnable? = null
     private var captureTimeoutTask: Runnable? = null
+    private var notificationReady = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         OrionBackgroundState.mark(true)
+
+        // Foreground first. Everything else happens afterwards.
         createNotificationChannel()
-        feedback = FeedbackPreferences(this)
-        speechOutput = SpeechOutput(this)
-        OrionRuntime.refreshSession(this)
-        OrionRuntime.startServer(this)
-        updateNotification()
+        if (!startInForeground()) {
+            // startForeground failed (usually a notification problem). Bail out
+            // without crashing the process.
+            OrionBackgroundState.mark(false)
+            stopSelf()
+            return
+        }
+
+        try {
+            speechOutput = SpeechOutput(this)
+        } catch (error: Exception) {
+            speechOutput = null
+        }
+
+        // Heavy work runs after we are already foreground.
+        mainHandler.post { initializeRuntime() }
+    }
+
+    private fun initializeRuntime() {
+        try {
+            feedback = FeedbackPreferences(this)
+            OrionRuntime.refreshSession(this)
+            OrionRuntime.startServer(this)
+            runtimeReady = true
+            if (shouldListen) enterStandby(STANDBY_START_DELAY)
+        } catch (error: Exception) {
+            runtimeReady = false
+            shouldListen = false
+            stopSelf()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -98,24 +125,32 @@ class WakeWordService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startInForeground()
+        if (!notificationReady) {
+            // onCreate is still finishing; retry shortly instead of racing it.
+            mainHandler.postDelayed({ onStartCommand(intent, flags, startId) }, 120)
+            return START_STICKY
+        }
         if (!hasMicrophonePermission()) {
-            announce("Нужен доступ к микрофону", thenStop = true)
+            shouldListen = false
+            stopSelf()
             return START_NOT_STICKY
         }
         shouldListen = true
-        enterStandby(STANDBY_START_DELAY)
+        phase = Phase.STANDBY
+        if (runtimeReady) enterStandby(STANDBY_START_DELAY)
         return START_STICKY
     }
 
     override fun onDestroy() {
         shouldListen = false
         OrionBackgroundState.mark(false)
-        OrionBackgroundState.reportRestarts(0)
         cancelResume()
         cancelCaptureTimeout()
         destroyRecognizer()
-        speechOutput?.shutdown()
+        try {
+            speechOutput?.shutdown()
+        } catch (_: Exception) {
+        }
         speechOutput = null
         super.onDestroy()
     }
@@ -133,11 +168,13 @@ class WakeWordService : Service() {
             if (!shouldListen) return
             val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull() ?: return
-
-            // The assistant's own voice must never count as a wake word.
             if (pacing.isEcho(text)) return
 
-            val detected = WakeWordDetector.detect(text) ?: return
+            val detected = try {
+                WakeWordDetector.detect(text)
+            } catch (_: Exception) {
+                null
+            } ?: return
             if (phase == Phase.CAPTURING) return
 
             if (detected.command != null) {
@@ -145,7 +182,6 @@ class WakeWordService : Service() {
             } else {
                 phase = Phase.CAPTURING
                 armCaptureTimeout()
-                // Silent by default: speaking here re-enters the microphone.
                 announce("Слушаю")
             }
         }
@@ -174,7 +210,11 @@ class WakeWordService : Service() {
                 return
             }
 
-            val detected = WakeWordDetector.detect(text)
+            val detected = try {
+                WakeWordDetector.detect(text)
+            } catch (_: Exception) {
+                null
+            }
             when {
                 detected?.command != null -> executeCommand(detected.command)
                 detected != null -> {
@@ -188,18 +228,15 @@ class WakeWordService : Service() {
 
         override fun onError(error: Int) {
             if (!shouldListen) return
-            val base = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) BUSY_DELAY else ERROR_DELAY
-            enterStandby(base)
+            enterStandby(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) BUSY_DELAY else ERROR_DELAY)
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }
 
     private fun beginUtterance() {
-        if (!shouldListen) return
+        if (!shouldListen || phase == Phase.EXECUTING || phase == Phase.SPEAKING) return
         if (OrionBackgroundState.foregroundMicActive) {
-            // The app screen owns the microphone; try again shortly instead of
-            // fighting over it (that contention also produced rapid beeps).
             scheduleResume(YIELD_DELAY)
             return
         }
@@ -233,7 +270,11 @@ class WakeWordService : Service() {
         phase = Phase.EXECUTING
         stopRecognizer()
         CoroutineScope(Dispatchers.IO).launch {
-            val response = resolveResponse(this@WakeWordService, phrase)
+            val response = try {
+                resolveResponse(this@WakeWordService, phrase)
+            } catch (error: Exception) {
+                "Команда не выполнена."
+            }
             withContext(Dispatchers.Main) {
                 phase = Phase.SPEAKING
                 announce(response)
@@ -278,43 +319,49 @@ class WakeWordService : Service() {
         }
     }
 
-    // ---------- Speaking and resuming ----------
+    // ---------- Speaking ----------
 
     /**
-     * Speaks the text (if voice confirmation is on) and resumes listening only
-     * after the engine stopped. The microphone is never active during speech,
-     * which is what previously caused the assistant to hear itself.
+     * Speaks the text when voice confirmation is enabled and resumes listening
+     * only afterwards. The microphone is never active during speech.
      */
     private fun announce(text: String, thenStop: Boolean = false) {
         cancelResume()
         stopRecognizer()
 
-        if (!feedback.voiceConfirmationEnabled() || text.isBlank()) {
+        val voiceEnabled = try {
+            feedback?.voiceConfirmationEnabled() ?: false
+        } catch (_: Exception) {
+            false
+        }
+
+        if (!voiceEnabled || text.isBlank()) {
             pacing.clearSpoken()
-            if (thenStop) {
-                stopSelf()
-            } else {
-                scheduleResume(POST_SPEECH_SETTLE)
-            }
+            finishAnnouncement(thenStop)
             return
         }
 
         pacing.recordSpoken(text)
         phase = Phase.SPEAKING
-        val engine = speechOutput ?: run {
+        val engine = speechOutput
+        if (engine == null) {
             pacing.clearSpoken()
-            if (thenStop) stopSelf() else scheduleResume(POST_SPEECH_SETTLE)
+            finishAnnouncement(thenStop)
             return
         }
-
         engine.speak(text) {
             if (!shouldListen) return@speak
             pacing.clearSpoken()
-            if (thenStop) {
-                stopSelf()
-            } else {
-                scheduleResume(POST_SPEECH_SETTLE)
-            }
+            finishAnnouncement(thenStop)
+        }
+    }
+
+    private fun finishAnnouncement(thenStop: Boolean) {
+        if (thenStop) {
+            shouldListen = false
+            stopSelf()
+        } else {
+            scheduleResume(POST_SPEECH_SETTLE)
         }
     }
 
@@ -324,7 +371,6 @@ class WakeWordService : Service() {
         if (!shouldListen) return
         phase = Phase.STANDBY
         val delay = pacing.registerRestart(baseDelay)
-        OrionBackgroundState.reportRestarts(if (pacing.circuitOpen()) WakeWordPacing.MAX_RESTARTS_PER_WINDOW else -1)
         updateNotification()
         scheduleResume(delay)
     }
@@ -388,33 +434,43 @@ class WakeWordService : Service() {
 
     // ---------- Foreground notification ----------
 
-    private fun startInForeground() {
-        try {
+    private fun startInForeground(): Boolean {
+        return try {
+            val notification = buildNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 ServiceCompat.startForeground(
-                    this, NOTIFICATION_ID, buildNotification(),
+                    this, NOTIFICATION_ID, notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
                 )
             } else {
-                startForeground(NOTIFICATION_ID, buildNotification())
+                startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (_: Exception) {
-            shouldListen = false
-            stopSelf()
+            notificationReady = true
+            true
+        } catch (error: Exception) {
+            notificationReady = false
+            ServiceCrashGuard(this).recordCrash()
+            false
         }
     }
 
     private fun createNotificationChannel() {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(CHANNEL_ID, "Орион в фоне", NotificationManager.IMPORTANCE_LOW)
-        channel.description = "Отклик на «$DISPLAY_PHRASE»"
-        channel.setShowBadge(false)
-        manager.createNotificationChannel(channel)
+        try {
+            val manager = getSystemService(NotificationManager::class.java) ?: return
+            val channel = NotificationChannel(CHANNEL_ID, "Орион в фоне", NotificationManager.IMPORTANCE_LOW)
+            channel.description = "Отклик на «$DISPLAY_PHRASE»"
+            channel.setShowBadge(false)
+            manager.createNotificationChannel(channel)
+        } catch (_: Exception) {
+        }
     }
 
     private fun updateNotification() {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(NOTIFICATION_ID, buildNotification())
+        if (!notificationReady) return
+        try {
+            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -429,12 +485,12 @@ class WakeWordService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         val status = when {
-            pacing.circuitOpen() -> "Пауза ${pacing.circuitRemaining() / 1000} с (много перезапусков)"
+            pacing.circuitOpen() -> "Пауза ${pacing.circuitRemaining() / 1000} с"
             OrionBackgroundState.foregroundMicActive -> "Микрофон занят экраном"
             else -> "Скажите «$DISPLAY_PHRASE» и команду"
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_orion)
             .setContentTitle("Орион слушает")
             .setContentText(status)
             .setOngoing(true)
@@ -453,9 +509,8 @@ class WakeWordService : Service() {
         const val ACTION_STOP_LISTENING = "app.orion.assistant.ACTION_STOP_LISTENING"
         const val DISPLAY_PHRASE = "эй, Орион"
         const val CAPTURE_TIMEOUT_MILLIS = 9_000L
+        const val MIN_RESUME_DELAY = 1_200L
 
-        // Pacing tuned so the recognizer's own audio cue is rare and the loop
-        // can never run away, even if the recognition service misbehaves.
         const val STANDBY_START_DELAY = 800L
         const val STANDBY_IDLE_DELAY = 1_500L
         const val STANDBY_SETTLE_DELAY = 1_400L
@@ -465,11 +520,20 @@ class WakeWordService : Service() {
         const val ERROR_DELAY = 1_400L
 
         fun start(context: Context) {
-            ContextCompat.startForegroundService(context, Intent(context, WakeWordService::class.java))
+            try {
+                ContextCompat.startForegroundService(context, Intent(context, WakeWordService::class.java))
+            } catch (error: Exception) {
+                // startForegroundService from the background is rejected on
+                // Android 12+; the feature simply stays off until the app is open.
+                ServiceCrashGuard(context).recordCrash()
+            }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, WakeWordService::class.java))
+            try {
+                context.stopService(Intent(context, WakeWordService::class.java))
+            } catch (_: Exception) {
+            }
         }
     }
 }

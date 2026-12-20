@@ -20,6 +20,7 @@ import app.golos.assistant.BackgroundListeningPreferences
 import app.golos.assistant.FeedbackPreferences
 import app.golos.assistant.OrionBackgroundState
 import app.golos.assistant.OrionRuntime
+import app.golos.assistant.ServiceCrashGuard
 import app.golos.assistant.VoiceExecutionPreferences
 import app.golos.assistant.VoiceExecutionSettings
 import app.golos.assistant.WakeWordService
@@ -39,7 +40,7 @@ private enum class AppTab(val label: String, val icon: ImageVector) {
 }
 
 @Composable
-fun GolosApp(api: GolosApi, store: SessionStore) {
+fun GolosApp(api: GolosApi, store: SessionStore, crashGuard: ServiceCrashGuard) {
     val scope = rememberCoroutineScope()
     val appContext = LocalContext.current.applicationContext
     val voicePreferences = remember(appContext) { VoiceExecutionPreferences(appContext) }
@@ -52,20 +53,35 @@ fun GolosApp(api: GolosApi, store: SessionStore) {
     }
 
     val backgroundPreferences = remember(appContext) { BackgroundListeningPreferences(appContext) }
-    var backgroundEnabled by remember { mutableStateOf(backgroundPreferences.load()) }
+    // A previous service crash suspends the feature; the user re-enables it manually.
+    var backgroundEnabled by remember { mutableStateOf(backgroundPreferences.load() && !crashGuard.isSuspended()) }
     val feedbackPreferences = remember(appContext) { FeedbackPreferences(appContext) }
     var voiceConfirmation by remember { mutableStateOf(feedbackPreferences.voiceConfirmationEnabled()) }
     var backgroundRunning by remember { mutableStateOf(OrionBackgroundState.isRunning) }
+    var backgroundNotice by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         while (true) {
             backgroundRunning = OrionBackgroundState.isRunning
+            // If the service died after being enabled, turn the feature off and
+            // explain it, instead of leaving a broken switch behind.
+            if (backgroundEnabled && !backgroundRunning && !OrionBackgroundState.foregroundMicActive) {
+                if (crashGuard.isSuspended()) {
+                    backgroundPreferences.setEnabled(false)
+                    backgroundEnabled = false
+                    backgroundNotice = "Служба прослушивания остановилась из-за ошибки и была выключена. Попробуйте включить снова."
+                }
+            }
             delay(700)
         }
     }
 
     fun setBackgroundListening(enabled: Boolean) {
         backgroundPreferences.setEnabled(enabled)
+        if (enabled) {
+            crashGuard.clear()
+            backgroundNotice = null
+        }
         backgroundEnabled = enabled
         if (enabled) {
             OrionRuntime.refreshSession(appContext)
@@ -73,6 +89,7 @@ fun GolosApp(api: GolosApi, store: SessionStore) {
             WakeWordService.start(appContext)
         } else {
             WakeWordService.stop(appContext)
+            backgroundNotice = null
         }
     }
 
@@ -204,6 +221,7 @@ fun GolosApp(api: GolosApi, store: SessionStore) {
                         onVoiceSettingsChange = ::updateVoiceSettings,
                         backgroundEnabled = backgroundEnabled,
                         backgroundRunning = backgroundRunning,
+                        backgroundNotice = backgroundNotice,
                         voiceConfirmation = voiceConfirmation,
                         onVoiceConfirmationChange = { enabled ->
                             feedbackPreferences.setVoiceConfirmationEnabled(enabled)

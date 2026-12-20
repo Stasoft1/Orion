@@ -17,7 +17,7 @@ export function AndroidModalButton({ className, children }: { className: string;
       <Modal
         open={open} onClose={() => setOpen(false)} wide
         title={`${ANDROID_RELEASE.appName} ${ANDROID_RELEASE.version} · «Эй, Орион» в фоне`}
-        description="Фоновая служба ждёт активацию «эй, Орион» и выполняет команду без кнопки. Кнопочный режим с паузой и отменой тоже доступен."
+        description="Исправлен краш при включении прослушивания: служба больше не может уронить приложение. Активация «эй, Орион» работает без кнопок."
       >
         <div className="space-y-5">
           <div className="rounded-2xl border border-violet-400/25 bg-violet-500/[0.08] p-4">

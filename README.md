@@ -4,7 +4,7 @@
 голосовая консоль, публичный REST API и нативное Android-приложение на Kotlin +
 Jetpack Compose.
 
-## Android-приложение (3.2.0 «Орион»)
+## Android-приложение (3.3.0 «Орион»)
 
 - Страница загрузки: `/android`; APK `orion-android-3.0.0.apk`, исходники и ZIP рядом.
 - Пакет `app.orion.mobile`, название «Орион», Android 8.0+ (API 26). 47 unit-теста.
