@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# Environment and secrets — never commit
+.env
+.env.local
+.env.*.local
+private/
+*.jks
+*.keystore
+*.p12
+
+# Android build output and local config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/captures/
+
+# Generated release artifacts (rebuild with scripts/package-android.py)
+downloads/
+public/pkg/
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
+*.log
