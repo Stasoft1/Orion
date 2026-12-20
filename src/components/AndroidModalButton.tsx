@@ -17,7 +17,7 @@ export function AndroidModalButton({ className, children }: { className: string;
       <Modal
         open={open} onClose={() => setOpen(false)} wide
         title={`${ANDROID_RELEASE.appName} ${ANDROID_RELEASE.version} · «Эй, Орион» в фоне`}
-        description="Убраны регулярные сигналы в фоновой службе: уведомление публикуется один раз, распознаватель переиспользуется, паузы увеличены."
+        description="Дежурный режим без сессий распознавателя: только локальный VAD, поэтому в паузах тишина. Сессия открывается, когда вы начали говорить."
       >
         <div className="space-y-5">
           <div className="rounded-2xl border border-violet-400/25 bg-violet-500/[0.08] p-4">

@@ -10,11 +10,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioFormat
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -36,6 +38,10 @@ object OrionBackgroundState {
     @Volatile
     var foregroundMicActive: Boolean = false
 
+    /** True when the quiet streaming path is active (no recognition sessions while idle). */
+    @Volatile
+    var streamingStandby: Boolean = false
+
     fun mark(running: Boolean) {
         isRunning = running
     }
@@ -45,36 +51,42 @@ object OrionBackgroundState {
  * Foreground microphone service: stands by for «эй, Орион» and executes the
  * following command without any button press.
  *
- * Startup order matters. `startForeground()` must run before any heavy work,
- * otherwise Android kills the process with
- * `ForegroundServiceDidNotStartInTimeException` — that was the crash on toggle
- * and on app start. Heavy initialisation (database, HTTP server, TTS) is
- * deferred until the service is already in the foreground.
+ * Quiet standby (Android 13+): the service owns the microphone through
+ * [MicAudioSource] and only runs voice-activity detection. No SpeechRecognizer
+ * session is open while idle, so the recognition service never starts a session
+ * and never plays the audio cue that was heard as beeping. A recognition session
+ * is opened only once the user actually starts speaking, and the pre-speech audio
+ * (including the wake word) is streamed in from a ring buffer.
  *
- * Feedback-loop protections from 3.2.0 are unchanged: paced restarts with a
- * circuit breaker, echo suppression, microphone released while TTS talks, and
- * yielding the microphone to the app screen.
+ * Legacy standby (Android < 13 or a recognizer that rejects caller audio): the
+ * paced loop from 3.4.0, where the system cue is unavoidable.
  */
 class WakeWordService : Service() {
 
-    private enum class Phase { IDLE, STANDBY, CAPTURING, SPEAKING, EXECUTING, SUSPENDED }
+    private enum class Phase { IDLE, STANDBY, CAPTURING, EXECUTING }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var speechOutput: SpeechOutput? = null
-    private val pacing = WakeWordPacing()
-
     private var feedback: FeedbackPreferences? = null
+    private val pacing = WakeWordPacing()
 
     @Volatile
     private var shouldListen = false
 
     @Volatile
-    private var phase = Phase.IDLE
+    private var phase = Phase.STANDBY
 
     @Volatile
-    private var runtimeReady = false
+    private var streamingSession = false
 
+    @Volatile
+    private var quietModeSupported = false
+
+    @Volatile
+    private var quietSessionFailures = 0
+
+    private var micSource: MicAudioSource? = null
     private var resumeTask: Runnable? = null
     private var captureTimeoutTask: Runnable? = null
     private var notificationReady = false
@@ -85,23 +97,21 @@ class WakeWordService : Service() {
         super.onCreate()
         OrionBackgroundState.mark(true)
 
-        // Foreground first. Everything else happens afterwards.
         createNotificationChannel()
         if (!startInForeground()) {
-            // startForeground failed (usually a notification problem). Bail out
-            // without crashing the process.
             OrionBackgroundState.mark(false)
             stopSelf()
             return
         }
-
         try {
             speechOutput = SpeechOutput(this)
-        } catch (error: Exception) {
+        } catch (_: Exception) {
             speechOutput = null
         }
 
-        // Heavy work runs after we are already foreground.
+        quietModeSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        OrionBackgroundState.streamingStandby = quietModeSupported
+
         mainHandler.post { initializeRuntime() }
     }
 
@@ -110,13 +120,9 @@ class WakeWordService : Service() {
             feedback = FeedbackPreferences(this)
             OrionRuntime.refreshSession(this)
             OrionRuntime.startServer(this)
-            runtimeReady = true
-            if (shouldListen) enterStandby(STANDBY_START_DELAY)
-        } catch (error: Exception) {
-            runtimeReady = false
-            shouldListen = false
-            stopSelf()
+        } catch (_: Exception) {
         }
+        if (shouldListen && quietModeSupported) startMicStandby()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -126,7 +132,6 @@ class WakeWordService : Service() {
             return START_NOT_STICKY
         }
         if (!notificationReady) {
-            // onCreate is still finishing; retry shortly instead of racing it.
             mainHandler.postDelayed({ onStartCommand(intent, flags, startId) }, 120)
             return START_STICKY
         }
@@ -137,16 +142,22 @@ class WakeWordService : Service() {
         }
         shouldListen = true
         phase = Phase.STANDBY
-        if (runtimeReady) enterStandby(STANDBY_START_DELAY)
+        if (quietModeSupported) startMicStandby()
         return START_STICKY
     }
 
     override fun onDestroy() {
         shouldListen = false
         OrionBackgroundState.mark(false)
+        OrionBackgroundState.streamingStandby = false
         cancelResume()
         cancelCaptureTimeout()
         destroyRecognizer()
+        try {
+            micSource?.stop()
+        } catch (_: Exception) {
+        }
+        micSource = null
         try {
             speechOutput?.shutdown()
         } catch (_: Exception) {
@@ -155,9 +166,76 @@ class WakeWordService : Service() {
         super.onDestroy()
     }
 
-    // ---------- Recognition loop ----------
+    // ---------- Quiet standby: VAD + caller-fed recognition session ----------
 
-    private val listener = object : RecognitionListener {
+    private val micListener = object : MicAudioSource.Listener {
+        override fun onSpeechStart(readEnd: ParcelFileDescriptor) {
+            openStreamingSession(readEnd)
+        }
+
+        override fun onSpeechEnd() {
+            // The pipe is closed by the source; the recognizer delivers results.
+            cancelCaptureTimeout()
+            armCaptureTimeout(CAPTURE_FINALIZE_MILLIS)
+        }
+    }
+
+    private fun startMicStandby() {
+        if (micSource == null) {
+            micSource = MicAudioSource(this)
+        }
+        micSource?.start(micListener)
+    }
+
+    private fun openStreamingSession(readEnd: ParcelFileDescriptor) {
+        if (!shouldListen || OrionBackgroundState.foregroundMicActive) {
+            try {
+                readEnd.close()
+            } catch (_: Exception) {
+            }
+            return
+        }
+        destroyRecognizer()
+        phase = Phase.CAPTURING
+
+        val instance = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (_: Exception) {
+            enterLegacyMode()
+            try {
+                readEnd.close()
+            } catch (_: Exception) {
+            }
+            return
+        }
+        recognizer = instance
+        instance.setRecognitionListener(streamingListener)
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ru-RU")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readEnd)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, AudioFormatSpec.SAMPLE_RATE)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, AudioFormatSpec.CHANNELS)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+        }
+        try {
+            instance.startListening(intent)
+            armCaptureTimeout(CAPTURE_FINALIZE_MILLIS)
+        } catch (_: Exception) {
+            destroyRecognizer()
+            enterLegacyMode()
+            try {
+                readEnd.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private val streamingListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) = Unit
         override fun onBeginningOfSpeech() = Unit
         override fun onRmsChanged(rmsdB: Float) = Unit
@@ -169,19 +247,85 @@ class WakeWordService : Service() {
             val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull() ?: return
             if (pacing.isEcho(text)) return
+            val detected = try {
+                WakeWordDetector.detect(text)
+            } catch (_: Exception) {
+                null
+            }
+            // A wake word plus command heard mid-stream lets us stop capturing early.
+            if (detected?.command != null && phase == Phase.CAPTURING) {
+                micSource?.endUtterance()
+            }
+        }
 
+        override fun onResults(results: Bundle?) {
+            if (!shouldListen) return
+            quietSessionFailures = 0
+            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()?.trim().orEmpty()
+            phase = Phase.STANDBY
+            when {
+                pacing.isEcho(text) -> Unit
+                text.isNotBlank() -> executeCommand(text)
+                else -> Unit
+            }
+        }
+
+        override fun onError(error: Int) {
+            if (!shouldListen) return
+            // A recognizer that ignores caller audio ends the session on its own
+            // (one-shot behaviour) or reports a client error; fall back to the
+            // legacy paced loop, where the system cue is unavoidable.
+            if (error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                error == SpeechRecognizer.ERROR_AUDIO
+            ) {
+                enterLegacyMode()
+                return
+            }
+            quietSessionFailures += 1
+            if (quietSessionFailures >= QUIET_MODE_FAILURE_LIMIT) enterLegacyMode()
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+    }
+
+    private fun enterLegacyMode() {
+        if (!quietModeSupported) return
+        quietModeSupported = false
+        OrionBackgroundState.streamingStandby = false
+        destroyRecognizer()
+        try {
+            micSource?.stop()
+        } catch (_: Exception) {
+        }
+        phase = Phase.STANDBY
+        if (shouldListen) beginLegacyUtterance()
+    }
+
+    // ---------- Legacy standby: paced recognition loop ----------
+
+    private val legacyListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) = Unit
+        override fun onBeginningOfSpeech() = Unit
+        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+        override fun onEndOfSpeech() = Unit
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (!shouldListen) return
+            val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull() ?: return
+            if (pacing.isEcho(text)) return
             val detected = try {
                 WakeWordDetector.detect(text)
             } catch (_: Exception) {
                 null
             } ?: return
             if (phase == Phase.CAPTURING) return
-
-            if (detected.command != null) {
-                executeCommand(detected.command)
-            } else {
+            if (detected.command != null) executeCommand(detected.command) else {
                 phase = Phase.CAPTURING
-                armCaptureTimeout()
+                armCaptureTimeout(CAPTURE_TIMEOUT_MILLIS)
                 announce("Слушаю")
             }
         }
@@ -190,25 +334,20 @@ class WakeWordService : Service() {
             if (!shouldListen) return
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()?.trim().orEmpty()
-
             if (phase == Phase.CAPTURING) {
-                phase = Phase.IDLE
+                phase = Phase.STANDBY
                 cancelCaptureTimeout()
                 when {
-                    pacing.isEcho(text) -> enterStandby(STANDBY_SETTLE_DELAY)
+                    pacing.isEcho(text) -> scheduleLegacyResume(STANDBY_SETTLE_DELAY)
                     text.isNotBlank() -> executeCommand(text)
                     else -> {
                         announce("Не услышал команду")
-                        enterStandby(STANDBY_SETTLE_DELAY)
+                        scheduleLegacyResume(STANDBY_SETTLE_DELAY)
                     }
                 }
                 return
             }
-
-            if (pacing.isEcho(text)) {
-                enterStandby(STANDBY_SETTLE_DELAY)
-                return
-            }
+            if (pacing.isEcho(text)) return scheduleLegacyResume(STANDBY_SETTLE_DELAY)
 
             val detected = try {
                 WakeWordDetector.detect(text)
@@ -219,44 +358,53 @@ class WakeWordService : Service() {
                 detected?.command != null -> executeCommand(detected.command)
                 detected != null -> {
                     phase = Phase.CAPTURING
-                    armCaptureTimeout()
+                    armCaptureTimeout(CAPTURE_TIMEOUT_MILLIS)
                     announce("Слушаю")
                 }
-                else -> enterStandby(STANDBY_IDLE_DELAY)
+                else -> scheduleLegacyResume(STANDBY_IDLE_DELAY)
             }
         }
 
         override fun onError(error: Int) {
             if (!shouldListen) return
-            enterStandby(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) BUSY_DELAY else ERROR_DELAY)
+            if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT) {
+                destroyRecognizer()
+            }
+            scheduleLegacyResume(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) BUSY_DELAY else ERROR_DELAY)
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }
 
-    private fun beginUtterance() {
-        if (!shouldListen || phase == Phase.EXECUTING || phase == Phase.SPEAKING) return
+    private fun beginLegacyUtterance() {
+        if (!shouldListen || phase == Phase.EXECUTING) return
         if (OrionBackgroundState.foregroundMicActive) {
-            scheduleResume(YIELD_DELAY)
+            scheduleLegacyResume(YIELD_DELAY)
             return
         }
         if (pacing.circuitOpen()) {
-            scheduleResume(pacing.circuitRemaining())
+            scheduleLegacyResume(pacing.circuitRemaining())
             return
         }
-
+        val instance = ensureRecognizer() ?: run {
+            scheduleLegacyResume(BUSY_DELAY)
+            return@run null
+        } ?: return
         phase = Phase.STANDBY
-        val instance = ensureRecognizer()
-        if (instance == null) {
-            enterStandby(BUSY_DELAY)
-            return
-        }
         try {
-            instance.startListening(orchestrationIntent())
+            instance.startListening(legacyIntent())
         } catch (_: Exception) {
             destroyRecognizer()
-            enterStandby(BUSY_DELAY)
+            scheduleLegacyResume(BUSY_DELAY)
         }
+    }
+
+    private fun scheduleLegacyResume(delay: Long) {
+        if (!shouldListen) return
+        cancelResume()
+        val task = Runnable { beginLegacyUtterance() }
+        resumeTask = task
+        mainHandler.postDelayed(task, pacing.registerRestart(delay))
     }
 
     // ---------- Command execution ----------
@@ -268,12 +416,12 @@ class WakeWordService : Service() {
         CoroutineScope(Dispatchers.IO).launch {
             val response = try {
                 resolveResponse(this@WakeWordService, phrase)
-            } catch (error: Exception) {
+            } catch (_: Exception) {
                 "Команда не выполнена."
             }
             withContext(Dispatchers.Main) {
-                phase = Phase.SPEAKING
                 announce(response)
+                phase = Phase.STANDBY
             }
         }
     }
@@ -317,10 +465,6 @@ class WakeWordService : Service() {
 
     // ---------- Speaking ----------
 
-    /**
-     * Speaks the text when voice confirmation is enabled and resumes listening
-     * only afterwards. The microphone is never active during speech.
-     */
     private fun announce(text: String, thenStop: Boolean = false) {
         cancelResume()
         stopRecognizer()
@@ -338,7 +482,6 @@ class WakeWordService : Service() {
         }
 
         pacing.recordSpoken(text)
-        phase = Phase.SPEAKING
         val engine = speechOutput
         if (engine == null) {
             pacing.clearSpoken()
@@ -356,45 +499,30 @@ class WakeWordService : Service() {
         if (thenStop) {
             shouldListen = false
             stopSelf()
+        } else if (quietModeSupported) {
+            startMicStandby()
         } else {
-            scheduleResume(POST_SPEECH_SETTLE)
+            scheduleLegacyResume(POST_SPEECH_SETTLE)
         }
     }
 
-    // ---------- Scheduling ----------
+    // ---------- Scheduling and recognizer helpers ----------
 
-    private fun enterStandby(baseDelay: Long) {
-        if (!shouldListen) return
-        phase = Phase.STANDBY
-        val delay = pacing.registerRestart(baseDelay)
-        // No notification update here: re-posting an ongoing notification on every
-        // cycle makes many devices play the notification sound each time, which was
-        // heard as constant beeping. The notification is posted once, unchanged.
-        scheduleResume(delay)
-    }
-
-    private fun scheduleResume(delayMillis: Long) {
-        cancelResume()
-        val task = Runnable { beginUtterance() }
-        resumeTask = task
-        mainHandler.postDelayed(task, delayMillis)
-    }
-
-    private fun cancelResume() {
-        resumeTask?.let(mainHandler::removeCallbacks)
-        resumeTask = null
-    }
-
-    private fun armCaptureTimeout() {
+    private fun armCaptureTimeout(millis: Long) {
         cancelCaptureTimeout()
         val task = Runnable {
-            if (!shouldListen || phase != Phase.CAPTURING) return@Runnable
-            phase = Phase.IDLE
-            announce("Не услышал команду")
-            enterStandby(STANDBY_SETTLE_DELAY)
+            if (!shouldListen) return@Runnable
+            when (phase) {
+                Phase.CAPTURING -> {
+                    phase = Phase.STANDBY
+                    announce("Не услышал команду")
+                    if (quietModeSupported) startMicStandby() else scheduleLegacyResume(STANDBY_SETTLE_DELAY)
+                }
+                else -> Unit
+            }
         }
         captureTimeoutTask = task
-        mainHandler.postDelayed(task, CAPTURE_TIMEOUT_MILLIS)
+        mainHandler.postDelayed(task, millis)
     }
 
     private fun cancelCaptureTimeout() {
@@ -402,18 +530,6 @@ class WakeWordService : Service() {
         captureTimeoutTask = null
     }
 
-    private fun stopRecognizer() {
-        try {
-            recognizer?.stopListening()
-        } catch (_: Exception) {
-        }
-    }
-
-    /**
-     * Reuses one recognizer across utterances. Destroying and re-creating it on
-     * every cycle made the system play its start cue far more often; the platform
-     * allows startListening again once onResults/onError arrived.
-     */
     private fun ensureRecognizer(): SpeechRecognizer? {
         recognizer?.let { return it }
         val instance = try {
@@ -422,8 +538,15 @@ class WakeWordService : Service() {
             return null
         }
         recognizer = instance
-        instance.setRecognitionListener(listener)
+        instance.setRecognitionListener(legacyListener)
         return instance
+    }
+
+    private fun stopRecognizer() {
+        try {
+            recognizer?.stopListening()
+        } catch (_: Exception) {
+        }
     }
 
     private fun destroyRecognizer() {
@@ -439,7 +562,12 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun orchestrationIntent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    private fun cancelResume() {
+        resumeTask?.let(mainHandler::removeCallbacks)
+        resumeTask = null
+    }
+
+    private fun legacyIntent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ru-RU")
@@ -451,18 +579,17 @@ class WakeWordService : Service() {
 
     private fun startInForeground(): Boolean {
         return try {
-            val notification = buildNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 ServiceCompat.startForeground(
-                    this, NOTIFICATION_ID, notification,
+                    this, NOTIFICATION_ID, buildNotification(),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
                 )
             } else {
-                startForeground(NOTIFICATION_ID, notification)
+                startForeground(NOTIFICATION_ID, buildNotification())
             }
             notificationReady = true
             true
-        } catch (error: Exception) {
+        } catch (_: Exception) {
             notificationReady = false
             ServiceCrashGuard(this).recordCrash()
             false
@@ -491,8 +618,6 @@ class WakeWordService : Service() {
             Intent(this, WakeWordService::class.java).setAction(ACTION_STOP_LISTENING),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        // Static text on purpose: changing it would require re-posting the
-        // notification, which plays a sound on many devices.
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_orion)
             .setContentTitle("Орион слушает")
@@ -512,10 +637,12 @@ class WakeWordService : Service() {
         const val NOTIFICATION_ID = 4212
         const val ACTION_STOP_LISTENING = "app.orion.assistant.ACTION_STOP_LISTENING"
         const val DISPLAY_PHRASE = "эй, Орион"
+
+        /** Streamed sessions finalize after the source closes; keep a generous cap. */
+        const val CAPTURE_FINALIZE_MILLIS = 20_000L
         const val CAPTURE_TIMEOUT_MILLIS = 9_000L
-        // Downtime between recognition sessions. Longer pauses mean fewer system
-        // start cues; a 3-4 s duty cycle keeps the wake word usable and quiet.
-        const val STANDBY_START_DELAY = 1_800L
+        const val QUIET_MODE_FAILURE_LIMIT = 2
+
         const val STANDBY_IDLE_DELAY = 3_600L
         const val STANDBY_SETTLE_DELAY = 3_200L
         const val POST_SPEECH_SETTLE = 900L
@@ -526,9 +653,7 @@ class WakeWordService : Service() {
         fun start(context: Context) {
             try {
                 ContextCompat.startForegroundService(context, Intent(context, WakeWordService::class.java))
-            } catch (error: Exception) {
-                // startForegroundService from the background is rejected on
-                // Android 12+; the feature simply stays off until the app is open.
+            } catch (_: Exception) {
                 ServiceCrashGuard(context).recordCrash()
             }
         }
