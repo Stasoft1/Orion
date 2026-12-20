@@ -1,0 +1,23 @@
+# Secrets and machine-local configuration
+.private/
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.idsig
+**/local.properties
+
+# JavaScript / Next.js
+node_modules/
+.next/
+coverage/
+*.log
+*.tsbuildinfo
+
+# Android / Gradle
+.gradle/
+**/.gradle/
+android/build/
+android/app/build/
+

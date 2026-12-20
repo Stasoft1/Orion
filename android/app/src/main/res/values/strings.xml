@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Орион</string>
+    <string name="app_description">Ваш голосовой помощник</string>
+    <string name="wake_word_service_description">Прослушивание фразы «Эй, Орион» с постоянным уведомлением. Запускается и останавливается пользователем.</string>
+</resources>
