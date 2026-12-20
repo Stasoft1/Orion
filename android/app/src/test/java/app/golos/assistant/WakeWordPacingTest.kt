@@ -36,18 +36,6 @@ class WakeWordPacingTest {
         }
     }
 
-    @Test fun breakerDelayIsReportedWhileOpen() {
-        var now = 0L
-        val p = WakeWordPacing(clock = { now })
-        repeat(WakeWordPacing.MAX_RESTARTS_PER_WINDOW + 1) {
-            now += 100
-            p.registerRestart(100)
-        }
-        val remaining = p.circuitRemaining()
-        assertTrue(remaining > 0)
-        assertEquals(remaining, p.registerRestart(100))
-    }
-
     @Test fun circuitBreakerOpensAfterTooManyRestarts() {
         var now = 0L
         val p = WakeWordPacing(clock = { now })
@@ -74,12 +62,64 @@ class WakeWordPacingTest {
         assertTrue(p.registerRestart(300) >= WakeWordPacing.MIN_RESTART_MILLIS)
     }
 
+    @Test fun breakerDelayIsReportedWhileOpen() {
+        var now = 0L
+        val p = WakeWordPacing(clock = { now })
+        repeat(WakeWordPacing.MAX_RESTARTS_PER_WINDOW + 1) {
+            now += 100
+            p.registerRestart(100)
+        }
+        val remaining = p.circuitRemaining()
+        assertTrue(remaining > 0)
+        assertEquals(remaining, p.registerRestart(100))
+    }
+
     @Test fun healthyPaceNeverTripsBreaker() {
         var now = 0L
         val p = WakeWordPacing(clock = { now })
         repeat(150) {
             now += 2_000
             p.registerRestart(1_500)
+            assertFalse(p.circuitOpen())
+        }
+    }
+
+    @Test fun slowDutyCycleNeverOpensBreaker() {
+        var now = 0L
+        val p = WakeWordPacing(clock = { now })
+        // The service idles for 3.6 s per cycle; run this for ten minutes.
+        repeat(180) {
+            now += 3_600
+            val delay = p.registerRestart(3_600)
+            assertFalse(p.circuitOpen())
+            assertTrue(delay >= WakeWordPacing.MIN_RESTART_MILLIS)
+        }
+    }
+
+    @Test fun rapidRestartBurstOpensBreakerThenRecovers() {
+        var now = 0L
+        val p = WakeWordPacing(clock = { now })
+        repeat(WakeWordPacing.MAX_RESTARTS_PER_WINDOW + 1) {
+            now += 300
+            p.registerRestart(300)
+        }
+        assertTrue(p.circuitOpen())
+        now += WakeWordPacing.CIRCUIT_BREAKER_PAUSE + 1
+        assertFalse(p.circuitOpen())
+    }
+
+    @Test fun breakerRecoversAndStaysQuietAfterwards() {
+        var now = 0L
+        val p = WakeWordPacing(clock = { now })
+        repeat(WakeWordPacing.MAX_RESTARTS_PER_WINDOW + 1) {
+            now += 300
+            p.registerRestart(300)
+        }
+        now += WakeWordPacing.CIRCUIT_BREAKER_PAUSE + 1
+        p.registerRestart(3_600)
+        repeat(120) {
+            now += 2_000
+            p.registerRestart(3_600)
             assertFalse(p.circuitOpen())
         }
     }

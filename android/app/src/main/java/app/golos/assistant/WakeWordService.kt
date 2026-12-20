@@ -245,20 +245,16 @@ class WakeWordService : Service() {
             return
         }
 
-        destroyRecognizer()
         phase = Phase.STANDBY
-
-        val instance = try {
-            SpeechRecognizer.createSpeechRecognizer(this)
-        } catch (_: Exception) {
+        val instance = ensureRecognizer()
+        if (instance == null) {
             enterStandby(BUSY_DELAY)
             return
         }
-        recognizer = instance
-        instance.setRecognitionListener(listener)
         try {
             instance.startListening(orchestrationIntent())
         } catch (_: Exception) {
+            destroyRecognizer()
             enterStandby(BUSY_DELAY)
         }
     }
@@ -371,7 +367,9 @@ class WakeWordService : Service() {
         if (!shouldListen) return
         phase = Phase.STANDBY
         val delay = pacing.registerRestart(baseDelay)
-        updateNotification()
+        // No notification update here: re-posting an ongoing notification on every
+        // cycle makes many devices play the notification sound each time, which was
+        // heard as constant beeping. The notification is posted once, unchanged.
         scheduleResume(delay)
     }
 
@@ -409,6 +407,23 @@ class WakeWordService : Service() {
             recognizer?.stopListening()
         } catch (_: Exception) {
         }
+    }
+
+    /**
+     * Reuses one recognizer across utterances. Destroying and re-creating it on
+     * every cycle made the system play its start cue far more often; the platform
+     * allows startListening again once onResults/onError arrived.
+     */
+    private fun ensureRecognizer(): SpeechRecognizer? {
+        recognizer?.let { return it }
+        val instance = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (_: Exception) {
+            return null
+        }
+        recognizer = instance
+        instance.setRecognitionListener(listener)
+        return instance
     }
 
     private fun destroyRecognizer() {
@@ -465,14 +480,6 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun updateNotification() {
-        if (!notificationReady) return
-        try {
-            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification())
-        } catch (_: Exception) {
-        }
-    }
-
     private fun buildNotification(): Notification {
         val openApp = PendingIntent.getActivity(
             this, 0,
@@ -484,15 +491,12 @@ class WakeWordService : Service() {
             Intent(this, WakeWordService::class.java).setAction(ACTION_STOP_LISTENING),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        val status = when {
-            pacing.circuitOpen() -> "Пауза ${pacing.circuitRemaining() / 1000} с"
-            OrionBackgroundState.foregroundMicActive -> "Микрофон занят экраном"
-            else -> "Скажите «$DISPLAY_PHRASE» и команду"
-        }
+        // Static text on purpose: changing it would require re-posting the
+        // notification, which plays a sound on many devices.
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_orion)
             .setContentTitle("Орион слушает")
-            .setContentText(status)
+            .setContentText("Скажите «$DISPLAY_PHRASE» и команду")
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setContentIntent(openApp)
@@ -509,11 +513,11 @@ class WakeWordService : Service() {
         const val ACTION_STOP_LISTENING = "app.orion.assistant.ACTION_STOP_LISTENING"
         const val DISPLAY_PHRASE = "эй, Орион"
         const val CAPTURE_TIMEOUT_MILLIS = 9_000L
-        const val MIN_RESUME_DELAY = 1_200L
-
-        const val STANDBY_START_DELAY = 800L
-        const val STANDBY_IDLE_DELAY = 1_500L
-        const val STANDBY_SETTLE_DELAY = 1_400L
+        // Downtime between recognition sessions. Longer pauses mean fewer system
+        // start cues; a 3-4 s duty cycle keeps the wake word usable and quiet.
+        const val STANDBY_START_DELAY = 1_800L
+        const val STANDBY_IDLE_DELAY = 3_600L
+        const val STANDBY_SETTLE_DELAY = 3_200L
         const val POST_SPEECH_SETTLE = 900L
         const val YIELD_DELAY = 1_200L
         const val BUSY_DELAY = 2_000L
