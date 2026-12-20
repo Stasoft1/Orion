@@ -16,6 +16,8 @@ import app.golos.assistant.WakeWordService
 fun BackgroundListeningCard(
     enabled: Boolean,
     running: Boolean,
+    voiceConfirmation: Boolean,
+    onVoiceConfirmationChange: (Boolean) -> Unit,
     onToggle: (Boolean) -> Unit,
 ) {
     GlassCard(Modifier.fillMaxWidth()) {
@@ -47,7 +49,7 @@ fun BackgroundListeningCard(
 
             Spacer(Modifier.height(12.dp))
             Text(
-                "Произнесите «${WakeWordService.DISPLAY_PHRASE}» — Орион ответит «Слушаю» и выполнит следующую фразу. Работает и в одной фразе: «${WakeWordService.DISPLAY_PHRASE}, позвони маме».",
+                "Произнесите «${WakeWordService.DISPLAY_PHRASE}», затем команду — или одной фразой: «${WakeWordService.DISPLAY_PHRASE}, позвони маме».",
                 color = Mist,
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -56,6 +58,26 @@ fun BackgroundListeningCard(
                 color = Mist,
                 style = MaterialTheme.typography.bodySmall,
             )
+
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Голосовые подтверждения", color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Выключено — служба молчит. Рекомендуем: фраза «Слушаю» слышалась микрофоном и создавала звуковые циклы.",
+                        color = Mist,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Switch(
+                    checked = voiceConfirmation,
+                    onCheckedChange = onVoiceConfirmationChange,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = VioletDeep,
+                    ),
+                )
+            }
 
             Spacer(Modifier.height(12.dp))
             Surface(
@@ -71,9 +93,9 @@ fun BackgroundListeningCard(
                     )
                     Text(
                         "• Активация распознаётся системным сервисом речи (у многих устройств это онлайн-сервис), поэтому нужен интернет и он может ошибаться.\n" +
-                            "• Микрофон остаётся активным всё время работы службы; батарея расходуется быстрее.\n" +
-                            "• На Android 14+ система может приостановить микрофон, когда Орион свёрнут. Откройте приложение — служба продолжит работу.\n" +
-                            "• Открытие приложений из фона ограничено Android; для них подскажут разблокировать телефон.",
+                            "• Сам распознаватель Android издаёт короткий сигнал при каждом запуске — это нормально; служба делает перезапуски редко.\n" +
+                            "• Микрофон активен всё время работы службы; батарея расходуется быстрее.\n" +
+                            "• На Android 14+ система может приостановить микрофон, когда Орион свёрнут. Откройте приложение — служба продолжит работу.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }

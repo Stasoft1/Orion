@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import app.golos.assistant.BackgroundListeningPreferences
+import app.golos.assistant.FeedbackPreferences
 import app.golos.assistant.OrionBackgroundState
 import app.golos.assistant.OrionRuntime
 import app.golos.assistant.VoiceExecutionPreferences
@@ -52,6 +53,8 @@ fun GolosApp(api: GolosApi, store: SessionStore) {
 
     val backgroundPreferences = remember(appContext) { BackgroundListeningPreferences(appContext) }
     var backgroundEnabled by remember { mutableStateOf(backgroundPreferences.load()) }
+    val feedbackPreferences = remember(appContext) { FeedbackPreferences(appContext) }
+    var voiceConfirmation by remember { mutableStateOf(feedbackPreferences.voiceConfirmationEnabled()) }
     var backgroundRunning by remember { mutableStateOf(OrionBackgroundState.isRunning) }
 
     LaunchedEffect(Unit) {
@@ -201,6 +204,11 @@ fun GolosApp(api: GolosApi, store: SessionStore) {
                         onVoiceSettingsChange = ::updateVoiceSettings,
                         backgroundEnabled = backgroundEnabled,
                         backgroundRunning = backgroundRunning,
+                        voiceConfirmation = voiceConfirmation,
+                        onVoiceConfirmationChange = { enabled ->
+                            feedbackPreferences.setVoiceConfirmationEnabled(enabled)
+                            voiceConfirmation = enabled
+                        },
                         onBackgroundListeningChange = ::setBackgroundListening,
                         onBaseUrlChange = ::changeBaseUrl,
                         onLogout = ::logout,

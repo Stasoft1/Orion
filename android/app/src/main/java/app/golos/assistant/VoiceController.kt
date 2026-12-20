@@ -146,38 +146,77 @@ class SpeechOutput(context: Context) {
     private var engine: TextToSpeech? = null
     private var ready = false
     private var pendingText: String? = null
+    private var pendingCallback: (() -> Unit)? = null
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     init {
         engine = TextToSpeech(context.applicationContext) { status ->
             ready = status == TextToSpeech.SUCCESS
             if (ready) {
                 engine?.language = Locale("ru", "RU")
-                pendingText?.let { speak(it) }
+                engine?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+                    override fun onDone(utteranceId: String?) {
+                        val callback = pendingCallback
+                        pendingCallback = null
+                        if (callback != null) mainHandler.post(callback)
+                    }
+
+                    override fun onError(utteranceId: String?) {
+                        val callback = pendingCallback
+                        pendingCallback = null
+                        if (callback != null) mainHandler.post(callback)
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        onError(utteranceId)
+                    }
+                })
+                pendingText?.let { text -> speak(text, pendingCallback); pendingCallback = null }
                 pendingText = null
             }
         }
     }
 
-    fun speak(text: String) {
-        if (text.isBlank()) return
+    /**
+     * Speaks the text and invokes [onDone] on the main thread once the engine is
+     * no longer playing — including errors and engine-not-ready fallback. Callers
+     * use it to keep the microphone off while the assistant is talking.
+     */
+    fun speak(text: String, onDone: (() -> Unit)? = null) {
+        if (text.isBlank()) {
+            onDone?.invoke()
+            return
+        }
         if (!ready) {
             pendingText = text
+            pendingCallback = onDone
             return
         }
         engine?.language = Locale("ru", "RU")
-        engine?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "golos-answer")
+        pendingCallback = onDone
+        engine?.speak(text, TextToSpeech.QUEUE_FLUSH, null, UTTERANCE_ID)
     }
 
     fun stop() {
         pendingText = null
+        val callback = pendingCallback
+        pendingCallback = null
         engine?.stop()
+        if (callback != null) mainHandler.post(callback)
     }
 
     fun shutdown() {
         pendingText = null
+        pendingCallback = null
         engine?.stop()
         engine?.shutdown()
         engine = null
         ready = false
+    }
+
+    private companion object {
+        const val UTTERANCE_ID = "orion-answer"
     }
 }

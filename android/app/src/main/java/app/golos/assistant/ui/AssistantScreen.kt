@@ -76,6 +76,13 @@ fun AssistantScreen(api: GolosApi, userName: String, voiceSettings: VoiceExecuti
     }
     var backgroundListening by remember { mutableStateOf(OrionBackgroundState.isRunning) }
 
+    // The background service yields the microphone while this screen records,
+    // so the two recognizers never contend (contention caused rapid beeping).
+    DisposableEffect(Unit) {
+        OrionBackgroundState.foregroundMicActive = false
+        onDispose { OrionBackgroundState.foregroundMicActive = false }
+    }
+
     LaunchedEffect(Unit) {
         while (true) {
             backgroundListening = OrionBackgroundState.isRunning
@@ -134,6 +141,7 @@ fun AssistantScreen(api: GolosApi, userName: String, voiceSettings: VoiceExecuti
     val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             speech.stop()
+            OrionBackgroundState.foregroundMicActive = true
             voice.start()
         } else if (!granted) {
             error = "Без доступа к микрофону можно вводить команды текстом"
@@ -162,6 +170,7 @@ fun AssistantScreen(api: GolosApi, userName: String, voiceSettings: VoiceExecuti
     fun handlePhrase(phrase: String, afterPermission: Boolean = false) {
         if (phrase.isBlank() || loading || !resumed) return
         cancelAutoExecution()
+        OrionBackgroundState.foregroundMicActive = false
         voice.stop()
         speech.stop()
         error = null
@@ -213,6 +222,7 @@ fun AssistantScreen(api: GolosApi, userName: String, voiceSettings: VoiceExecuti
                 Lifecycle.Event.ON_PAUSE -> {
                     resumed = false
                     cancelAutoExecution()
+                    OrionBackgroundState.foregroundMicActive = false
                     voice.stop()
                     speech.stop()
                 }
@@ -265,10 +275,13 @@ fun AssistantScreen(api: GolosApi, userName: String, voiceSettings: VoiceExecuti
         speech.stop()
         error = null
         if (listening || recognizing) {
+            OrionBackgroundState.foregroundMicActive = false
             voice.stop()
             return
         }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            // Tell the background service to stand down before grabbing the mic.
+            OrionBackgroundState.foregroundMicActive = true
             voice.start()
         } else {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -277,6 +290,7 @@ fun AssistantScreen(api: GolosApi, userName: String, voiceSettings: VoiceExecuti
 
     fun editText(value: String) {
         cancelAutoExecution()
+        OrionBackgroundState.foregroundMicActive = false
         voice.stop()
         text = value
     }
