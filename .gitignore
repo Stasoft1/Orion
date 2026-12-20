@@ -21,3 +21,5 @@ coverage/
 android/build/
 android/app/build/
 
+# Exported full-project bundle is distributed separately, not committed into itself.
+downloads/Orion-project-*.zip
